@@ -1,4 +1,4 @@
-﻿import base64
+import base64
 from dataclasses import dataclass
 from io import BytesIO
 
@@ -157,4 +157,72 @@ class HeuristicFaceEngine:
         return float(np.dot(vector_a, vector_b) / denom)
 
 
-face_engine = HeuristicFaceEngine()
+class FaceRecognitionEngine:
+    provider_name = "face_recognition-v1"
+
+    def enroll(self, frames: list[str]) -> EnrollmentResult:
+        import face_recognition
+        arrays = [self._decode_frame(frame) for frame in frames]
+        embeddings = []
+        for arr in arrays:
+            encodings = face_recognition.face_encodings(arr)
+            if encodings:
+                embeddings.append(encodings[0])
+        
+        if not embeddings:
+            raise FaceProcessingError("No faces found in the provided frames. Please look at the camera clearly.")
+        
+        vector = np.mean(embeddings, axis=0)
+        return EnrollmentResult(
+            embedding=vector.tolist(),
+            quality_score=1.0,  # Real model doesn't need simple quality
+            provider=self.provider_name,
+            diagnostics={"frame_count": len(arrays), "faces_found": len(embeddings)}
+        )
+
+    def verify(self, frames: list[str], reference_embedding: list[float], challenge: str) -> VerificationResult:
+        import face_recognition
+        arrays = [self._decode_frame(frame) for frame in frames]
+        embeddings = []
+        for arr in arrays:
+            encodings = face_recognition.face_encodings(arr)
+            if encodings:
+                embeddings.append(encodings[0])
+
+        if not embeddings:
+            raise FaceProcessingError("No face detected during check-in. Please ensure your face is fully visible.")
+
+        live_embedding = np.mean(embeddings, axis=0)
+        distance = face_recognition.face_distance([np.array(reference_embedding)], live_embedding)[0]
+        match_confidence = max(0.0, 1.0 - distance)
+        
+        # Keep basic heuristic liveness for now
+        heuristic = HeuristicFaceEngine()
+        liveness_score = heuristic._liveness_score([arr.astype(np.float32) / 255.0 for arr in arrays], challenge)
+
+        accepted = (
+            match_confidence >= settings.face_match_threshold
+            and liveness_score >= settings.liveness_min_score
+        )
+        
+        return VerificationResult(
+            embedding=live_embedding.tolist(),
+            provider=self.provider_name,
+            match_confidence=round(float(match_confidence), 4),
+            liveness_score=round(liveness_score, 4),
+            accepted=accepted,
+            diagnostics={"challenge": challenge, "distance": float(distance)}
+        )
+
+    def _decode_frame(self, payload: str) -> np.ndarray:
+        if "," in payload:
+            _, payload = payload.split(",", maxsplit=1)
+        raw = base64.b64decode(payload)
+        image = Image.open(BytesIO(raw)).convert("RGB")
+        return np.asarray(image)
+
+try:
+    import face_recognition
+    face_engine = FaceRecognitionEngine()
+except ImportError:
+    face_engine = HeuristicFaceEngine()
