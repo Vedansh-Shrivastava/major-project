@@ -132,7 +132,7 @@ class HeuristicFaceEngine:
         spoof_penalty = 0.25 if max(motion, default=0.0) < 0.01 else 0.0
 
         score = (0.4 * motion_score) + (0.25 * texture_score) + (0.35 * challenge_score) - spoof_penalty
-        return max(0.0, min(1.0, score))
+        return float(max(0.0, min(1.0, score)))
 
     def _challenge_score(self, grays: list[np.ndarray], challenge: str) -> float:
         challenge = challenge.lower()
@@ -157,72 +157,97 @@ class HeuristicFaceEngine:
         return float(np.dot(vector_a, vector_b) / denom)
 
 
-class FaceRecognitionEngine:
-    provider_name = "face_recognition-v1"
+class DeepFaceEngine:
+    provider_name = "deepface-vggface-v1"
 
     def enroll(self, frames: list[str]) -> EnrollmentResult:
-        import face_recognition
-        arrays = [self._decode_frame(frame) for frame in frames]
+        from deepface import DeepFace
+        
+        arrays = [self._decode_to_cv2(frame) for frame in frames]
         embeddings = []
-        for arr in arrays:
-            encodings = face_recognition.face_encodings(arr)
-            if encodings:
-                embeddings.append(encodings[0])
+        
+        for img in arrays:
+            try:
+                # Use VGG-Face as default, enforce_detection=True to ensure we have a face
+                objs = DeepFace.represent(img, model_name="VGG-Face", enforce_detection=True, detector_backend="opencv")
+                if objs:
+                    embeddings.append(objs[0]["embedding"])
+            except Exception:
+                continue
         
         if not embeddings:
-            raise FaceProcessingError("No faces found in the provided frames. Please look at the camera clearly.")
+            raise FaceProcessingError("No clear face detected in the enrollment frames. Ensure good lighting and look directly at the camera.")
         
+        # Average the embeddings for a more robust profile
         vector = np.mean(embeddings, axis=0)
+        norm = np.linalg.norm(vector)
+        final_embedding = (vector / norm).tolist() if norm > 0 else vector.tolist()
+
         return EnrollmentResult(
-            embedding=vector.tolist(),
-            quality_score=1.0,  # Real model doesn't need simple quality
+            embedding=final_embedding,
+            quality_score=1.0,
             provider=self.provider_name,
-            diagnostics={"frame_count": len(arrays), "faces_found": len(embeddings)}
+            diagnostics={"frame_count": len(frames), "successful_extractions": len(embeddings)}
         )
 
     def verify(self, frames: list[str], reference_embedding: list[float], challenge: str) -> VerificationResult:
-        import face_recognition
-        arrays = [self._decode_frame(frame) for frame in frames]
-        embeddings = []
-        for arr in arrays:
-            encodings = face_recognition.face_encodings(arr)
-            if encodings:
-                embeddings.append(encodings[0])
-
-        if not embeddings:
-            raise FaceProcessingError("No face detected during check-in. Please ensure your face is fully visible.")
-
-        live_embedding = np.mean(embeddings, axis=0)
-        distance = face_recognition.face_distance([np.array(reference_embedding)], live_embedding)[0]
-        match_confidence = max(0.0, 1.0 - distance)
+        from deepface import DeepFace
         
-        # Keep basic heuristic liveness for now
+        arrays = [self._decode_to_cv2(frame) for frame in frames]
+        live_embeddings = []
+        
+        for img in arrays:
+            try:
+                objs = DeepFace.represent(img, model_name="VGG-Face", enforce_detection=True, detector_backend="opencv")
+                if objs:
+                    live_embeddings.append(objs[0]["embedding"])
+            except Exception:
+                continue
+
+        if not live_embeddings:
+            raise FaceProcessingError("Authentication failed: No face detected. Please center your face in the frame.")
+
+        # Average live embeddings
+        live_vector = np.mean(live_embeddings, axis=0)
+        
+        # Calculate cosine similarity manually (DeepFace represent returns raw embeddings)
+        ref_vector = np.array(reference_embedding)
+        similarity = np.dot(live_vector, ref_vector) / (np.linalg.norm(live_vector) * np.linalg.norm(ref_vector))
+        match_confidence = float(max(0.0, similarity))
+
+        # Use heuristic liveness (requires RGB 0-1 arrays)
         heuristic = HeuristicFaceEngine()
-        liveness_score = heuristic._liveness_score([arr.astype(np.float32) / 255.0 for arr in arrays], challenge)
+        rgb_arrays = [cv2_to_rgb_normalized(img) for img in arrays]
+        liveness_score = heuristic._liveness_score(rgb_arrays, challenge)
 
         accepted = (
             match_confidence >= settings.face_match_threshold
             and liveness_score >= settings.liveness_min_score
         )
-        
+
         return VerificationResult(
-            embedding=live_embedding.tolist(),
+            embedding=live_vector.tolist(),
             provider=self.provider_name,
-            match_confidence=round(float(match_confidence), 4),
+            match_confidence=round(match_confidence, 4),
             liveness_score=round(liveness_score, 4),
             accepted=accepted,
-            diagnostics={"challenge": challenge, "distance": float(distance)}
+            diagnostics={"challenge": challenge, "frames_processed": len(live_embeddings)}
         )
 
-    def _decode_frame(self, payload: str) -> np.ndarray:
+    def _decode_to_cv2(self, payload: str) -> np.ndarray:
         if "," in payload:
             _, payload = payload.split(",", maxsplit=1)
         raw = base64.b64decode(payload)
-        image = Image.open(BytesIO(raw)).convert("RGB")
-        return np.asarray(image)
+        img = Image.open(BytesIO(raw)).convert("RGB")
+        # DeepFace/OpenCV works best with BGR or RGB numpy arrays
+        return np.array(img)
+
+def cv2_to_rgb_normalized(img: np.ndarray) -> np.ndarray:
+    # Converts 0-255 RGB to 0-1 RGB for the heuristic engine
+    return img.astype(np.float32) / 255.0
 
 try:
-    import face_recognition
-    face_engine = FaceRecognitionEngine()
+    import deepface
+    face_engine = DeepFaceEngine()
 except ImportError:
     face_engine = HeuristicFaceEngine()

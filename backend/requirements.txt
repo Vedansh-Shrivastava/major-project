@@ -10,4 +10,8 @@ Pillow==11.3.0
 numpy==2.3.2
 pytest==8.4.2
 httpx==0.28.1
+deepface==0.0.99
+tensorflow==2.21.0
+tf-keras==2.21.1
+opencv-python-headless
 
